@@ -1,0 +1,87 @@
+name: UTM - Conserver les 3 dernières publications
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch: {}  # Simulation uniquement
+
+permissions:
+  contents: write
+
+concurrency:
+  group: utm-retention-${{ github.event_name }}
+  cancel-in-progress: false
+
+jobs:
+  retention:
+    if: github.repository == 'James-Uncle/utm-updates'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Contrôler les publications UTM et appliquer la limite
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          api = "repos/James-Uncle/utm-updates/releases"
+          required = {"Setup_UTM.exe", "utm-release.json", "SHA256SUMS.txt"}
+          keep = 3
+
+          def read(endpoint, *options):
+              return json.loads(subprocess.check_output(["gh", "api", endpoint, *options]))
+
+          def utm(release):
+              if release["draft"] is not False or not release["published_at"]:
+                  return False
+              if not re.fullmatch(r"v[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}", release["tag_name"]):
+                  return False
+              assets = release["assets"]
+              return (len(assets) == len(required)
+                      and {a["name"] for a in assets} == required
+                      and all(a["state"] == "uploaded" and a["size"] > 0 for a in assets))
+
+          def catalogue():
+              pages = read(api + "?per_page=100", "--paginate", "--slurp")
+              releases = [r for page in pages for r in page if utm(r)]
+              if len({r["id"] for r in releases}) != len(releases):
+                  raise SystemExit("Catalogue instable. Relancer le contrôle.")
+              # Dates UTC GitHub. À la même seconde, départager par numéro de version.
+              return sorted(releases, key=lambda r: (
+                  r["published_at"], tuple(map(int, r["tag_name"][1:].split(".")))
+              ), reverse=True)
+
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+          live = os.environ["GITHUB_EVENT_NAME"] == "release" and event.get("action") == "published"
+          releases = catalogue()
+          if live:
+              new = event["release"]
+              if not any(r["id"] == new["id"] and r["tag_name"] == new["tag_name"] for r in releases):
+                  raise SystemExit("Publication absente, incomplète ou hors format UTM. Aucune suppression.")
+
+          def report(message):
+              print(message, flush=True)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  print("- " + message, file=summary)
+
+          report("Publication UTM" if live else "Simulation sans suppression")
+          for r in releases[:keep]:
+              report("Conserver " + r["tag_name"])
+          for r in reversed(releases[keep:]):
+              if not live:
+                  report("Suppression prévue pour " + r["tag_name"])
+                  continue
+              # Recontrôler le classement et l'identité avant chaque suppression.
+              old = catalogue()[keep:]
+              if not any(c["id"] == r["id"] and c["tag_name"] == r["tag_name"]
+                         and c["updated_at"] == r["updated_at"] for c in old):
+                  raise SystemExit("Catalogue modifié. Arrêt avant suppression de " + r["tag_name"])
+              if type(r["id"]) is not int or r["id"] <= 0:
+                  raise SystemExit("Identifiant de publication invalide.")
+              subprocess.run(["gh", "api", "--method", "DELETE", f"{api}/{r['id']}"], check=True)
+              report("Publication supprimée " + r["tag_name"])
